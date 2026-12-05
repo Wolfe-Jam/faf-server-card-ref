@@ -22,6 +22,7 @@ import { AI_CATALOG_MEDIA_TYPE,
 } from "./card.js";
 import { PROJECT_FAF } from "./projectfaf.js";
 import validate from "./validator.cjs"; // ajv standalone (precompiled, no runtime eval)
+import { fetchCard, SafeFetchError } from "./safe-fetch.js";
 
 const FAF_MEDIA_TYPE = "application/vnd.faf+yaml";
 
@@ -223,14 +224,13 @@ export default {
         }
       } else if (request.method === "GET" && url.searchParams.get("url")) {
         const target = url.searchParams.get("url");
+        // The caller names the URL: fetchCard checks every hop (https only,
+        // no private or internal hosts, ≤2 redirects, 5 s, 256 KB, JSON only).
         try {
-          const r = await fetch(target, {
-            headers: { accept: "application/mcp-server-card+json, application/json" },
-          });
-          if (!r.ok) return json({ error: `fetch ${target} → ${r.status}` }, { status: 400 });
-          card = await r.json();
-        } catch {
-          return json({ error: `could not fetch or parse ${target}` }, { status: 400 });
+          card = await fetchCard(target);
+        } catch (e) {
+          const why = e instanceof SafeFetchError ? e.message : "could not fetch or parse";
+          return json({ error: `${target}: ${why}` }, { status: 400 });
         }
       } else {
         return json({ usage: "POST a Server Card JSON body, or GET /validate?url=<card-url>" });
