@@ -22,6 +22,7 @@ import { AI_CATALOG_MEDIA_TYPE,
 } from "./card.js";
 import { PROJECT_FAF } from "./projectfaf.js";
 import validate from "./validator.cjs"; // ajv standalone (precompiled, no runtime eval)
+import { fetchCard, ownCardPath, SafeFetchError, UPSTREAM_FAILED } from "./safe-fetch.js";
 
 const FAF_MEDIA_TYPE = "application/vnd.faf+yaml";
 
@@ -223,14 +224,22 @@ export default {
         }
       } else if (request.method === "GET" && url.searchParams.get("url")) {
         const target = url.searchParams.get("url");
-        try {
-          const r = await fetch(target, {
-            headers: { accept: "application/mcp-server-card+json, application/json" },
-          });
-          if (!r.ok) return json({ error: `fetch ${target} → ${r.status}` }, { status: 400 });
-          card = await r.json();
-        } catch {
-          return json({ error: `could not fetch or parse ${target}` }, { status: 400 });
+        // This Worker's own card is validated in process, never fetched
+        // (the page's "check this site's own card" link asks for it).
+        // Any other URL: fetchCard checks every hop (https on 443, no
+        // private, internal, faf.one or own-host names, ≤2 redirects, 5 s,
+        // 256 KB). Failures after the first request share one message; the
+        // precise reason goes to the log only.
+        if (ownCardPath(target, url.hostname)) {
+          card = buildServerCard(url.host, nowISO);
+        } else {
+          try {
+            card = await fetchCard(target, fetch, url.hostname);
+          } catch (e) {
+            const why = e instanceof SafeFetchError ? e.message : UPSTREAM_FAILED;
+            console.warn(`validate ${target}: ${e instanceof SafeFetchError ? e.detail : e}`);
+            return json({ error: `${target}: ${why}` }, { status: 400 });
+          }
         }
       } else {
         return json({ usage: "POST a Server Card JSON body, or GET /validate?url=<card-url>" });
