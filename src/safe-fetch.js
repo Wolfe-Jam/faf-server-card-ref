@@ -2,12 +2,19 @@
  * Guarded fetch for GET /validate?url=: the caller names the URL, so every
  * hop is checked before the Worker requests it.
  *
- * Rules: https only, no credentials in the URL, no localhost / *.localhost /
- * *.internal names, no IP literal in a private, loopback, link-local,
- * metadata, shared or reserved range (IPv4 and IPv6, including IPv4 carried
- * inside IPv6). Redirects are followed by hand, at most 2, each hop checked
- * against the same rules. 5 s timeout for the whole chain, JSON content-type
- * required, body capped at 256 KB.
+ * Rules: https on the default port only, no credentials in the URL, no
+ * single-label names, no localhost / *.localhost / *.internal / *.local /
+ * *.home.arpa names, nothing on faf.one (this Worker's own zone), no IPv4
+ * literal in a private, loopback, link-local, metadata, shared or reserved
+ * range, and no IPv6 literal outside global unicast (2000::/3, minus 6to4,
+ * Teredo and documentation, which can carry or stand for other addresses).
+ * Redirects are followed by hand, at most 2, each hop checked against the
+ * same rules. 5 s timeout for the whole chain, body read included; JSON
+ * content-type required; body capped at 256 KB.
+ *
+ * Every failure after the first request is reported to the caller as one
+ * message (UPSTREAM_FAILED), so the endpoint can't be used to learn which
+ * hosts answer or how. The detailed reason stays on the error as `detail`.
  *
  * A hostname is checked as written; DNS answers are not (a Worker can't
  * resolve names itself), so a public name that resolves to a private address
@@ -28,6 +35,7 @@ const BLOCKED_V4 = [
   ["172.16.0.0", "172.31.255.255"], // private
   ["192.0.0.0", "192.0.0.255"], // IETF protocol assignments
   ["192.0.2.0", "192.0.2.255"], // documentation
+  ["192.88.99.0", "192.88.99.255"], // 6to4 relay anycast
   ["192.168.0.0", "192.168.255.255"], // private
   ["198.18.0.0", "198.19.255.255"], // benchmarking
   ["198.51.100.0", "198.51.100.255"], // documentation
@@ -74,17 +82,14 @@ function v6Groups(h) {
 function blockedV6(h) {
   const g = v6Groups(h);
   if (!g) return true; // unparseable: refuse
-  const embeddedV4 = () => `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
-  if (g.every((x) => x === 0)) return true; // ::
-  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1
-  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return blockedV4(embeddedV4()); // ::ffff:a.b.c.d
-  if (g.slice(0, 6).every((x) => x === 0)) return true; // ::a.b.c.d (deprecated compatible)
-  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return blockedV4(embeddedV4()); // NAT64
-  if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local (incl. fd00:ec2::254 metadata)
-  if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((g[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local (deprecated)
-  if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  // Only global unicast, 2000::/3. That alone refuses ::, ::1, ::ffff:a.b.c.d,
+  // ::a.b.c.d, 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64), 100::/64, fc00::/7
+  // (incl. fd00:ec2::254 metadata), fe80::/10, fec0::/10 and ff00::/8.
+  if ((g[0] & 0xe000) !== 0x2000) return true;
+  if (g[0] === 0x2002) return true; // 6to4: carries an IPv4 address
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true; // Teredo
   if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
+  if ((g[0] & 0xfff0) === 0x3ff0) return true; // 3fff::/20 documentation
   return false;
 }
 
@@ -98,14 +103,18 @@ export function rejectReason(raw) {
   }
   if (u.protocol !== "https:") return "only https: URLs are fetched";
   if (u.username || u.password) return "credentials in the URL are not allowed";
-  let host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (u.port) return "only the default https port is allowed";
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
   if (!host) return "no host";
   if (host === "localhost" || host.endsWith(".localhost")) return "localhost is not allowed";
-  if (host === "internal" || host.endsWith(".internal")) return "internal hostnames are not allowed";
+  const under = (zone) => host === zone || host.endsWith(`.${zone}`);
+  if (["internal", "local", "home.arpa"].some(under)) return "internal hostnames are not allowed";
+  if (under("faf.one")) return "this service's own domain is not fetched";
   if (host.startsWith("[") && host.endsWith("]")) {
     return blockedV6(host.slice(1, -1)) ? "private or reserved IPv6 address" : null;
   }
   if (isV4Literal(host)) return blockedV4(host) ? "private or reserved IPv4 address" : null;
+  if (!host.includes(".")) return "single-label hostnames are not allowed";
   return null;
 }
 
@@ -114,22 +123,36 @@ function isJsonType(ct) {
   return /^application\/([a-z0-9.+-]*\+)?json$/.test(t);
 }
 
-async function readCapped(res) {
+async function readCapped(res, signal) {
   const declared = Number(res.headers.get("content-length"));
-  if (declared > MAX_BYTES) throw new SafeFetchError(`response larger than ${MAX_BYTES} bytes`);
+  if (declared > MAX_BYTES) {
+    discard(res);
+    throw upstream(`response larger than ${MAX_BYTES} bytes`);
+  }
   if (!res.body) return "";
   const reader = res.body.getReader();
+  // The timer must stop a body that stalls or drips, whether or not the
+  // runtime ties the body stream to the fetch signal.
+  const onAbort = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", onAbort, { once: true });
+  const stop = aborted(signal);
   const chunks = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_BYTES) {
-      await reader.cancel();
-      throw new SafeFetchError(`response larger than ${MAX_BYTES} bytes`);
+  try {
+    for (;;) {
+      const { done, value } = await Promise.race([reader.read(), stop]);
+      // Cancelling on abort can end the read as "done"; that is a timeout.
+      if (signal.aborted) throw upstream(`timed out after ${TIMEOUT_MS / 1000}s`);
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw upstream(`response larger than ${MAX_BYTES} bytes`);
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
   const all = new Uint8Array(total);
   let off = 0;
@@ -140,7 +163,33 @@ async function readCapped(res) {
   return new TextDecoder().decode(all);
 }
 
-export class SafeFetchError extends Error {}
+/** What the caller sees for any failure after the first request is sent. */
+export const UPSTREAM_FAILED = "could not fetch a JSON Server Card from that URL";
+
+/**
+ * `message` is what the endpoint returns; `detail` is the precise reason.
+ * Refusals before any request keep their reason as the message; failures
+ * after it share UPSTREAM_FAILED.
+ */
+export class SafeFetchError extends Error {
+  constructor(message, detail = message) {
+    super(message);
+    this.detail = detail;
+  }
+}
+
+const upstream = (detail) => new SafeFetchError(UPSTREAM_FAILED, detail);
+
+function aborted(signal) {
+  return new Promise((_, reject) => {
+    if (signal.aborted) reject(upstream(`timed out after ${TIMEOUT_MS / 1000}s`));
+    signal.addEventListener("abort", () => reject(upstream(`timed out after ${TIMEOUT_MS / 1000}s`)), { once: true });
+  });
+}
+
+function discard(res) {
+  res.body?.cancel().catch(() => {});
+}
 
 /**
  * Fetch a Server Card from a caller-supplied URL under the rules above.
@@ -149,43 +198,55 @@ export class SafeFetchError extends Error {}
 export async function fetchCard(raw, fetchImpl = fetch) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timedOut = () => upstream(`timed out after ${TIMEOUT_MS / 1000}s`);
   try {
     let target = raw;
     for (let hop = 0; ; hop++) {
       const reason = rejectReason(target);
-      if (reason) throw new SafeFetchError(hop ? `redirect refused: ${reason}` : reason);
+      if (reason) throw hop ? upstream(`redirect refused: ${reason}`) : new SafeFetchError(reason);
+      // Fetch exactly the URL that was checked.
+      const href = new URL(target).href;
       let res;
       try {
-        res = await fetchImpl(target, {
+        res = await fetchImpl(href, {
           redirect: "manual",
           signal: controller.signal,
           headers: { accept: "application/mcp-server-card+json, application/json" },
         });
       } catch {
-        throw new SafeFetchError(controller.signal.aborted ? `timed out after ${TIMEOUT_MS / 1000}s` : "could not fetch");
+        throw controller.signal.aborted ? timedOut() : upstream("could not fetch");
       }
       if (res.status >= 300 && res.status < 400) {
+        discard(res);
         const loc = res.headers.get("location");
-        if (!loc) throw new SafeFetchError(`redirect ${res.status} without a Location`);
-        if (hop >= MAX_REDIRECTS) throw new SafeFetchError(`more than ${MAX_REDIRECTS} redirects`);
-        target = new URL(loc, target).toString();
+        if (!loc) throw upstream(`redirect ${res.status} without a Location`);
+        if (hop >= MAX_REDIRECTS) throw upstream(`more than ${MAX_REDIRECTS} redirects`);
+        try {
+          target = new URL(loc, href).toString();
+        } catch {
+          throw upstream("redirect to an invalid URL");
+        }
         continue;
       }
-      if (!res.ok) throw new SafeFetchError(`fetch returned ${res.status}`);
+      if (!res.ok) {
+        discard(res);
+        throw upstream(`fetch returned ${res.status}`);
+      }
       if (!isJsonType(res.headers.get("content-type"))) {
-        throw new SafeFetchError("response is not JSON (content-type)");
+        discard(res);
+        throw upstream("response is not JSON (content-type)");
       }
       let text;
       try {
-        text = await readCapped(res);
+        text = await readCapped(res, controller.signal);
       } catch (e) {
         if (e instanceof SafeFetchError) throw e;
-        throw new SafeFetchError(controller.signal.aborted ? `timed out after ${TIMEOUT_MS / 1000}s` : "could not read the response");
+        throw controller.signal.aborted ? timedOut() : upstream("could not read the response");
       }
       try {
         return JSON.parse(text);
       } catch {
-        throw new SafeFetchError("response is not valid JSON");
+        throw upstream("response is not valid JSON");
       }
     }
   } finally {
