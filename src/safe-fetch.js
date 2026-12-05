@@ -4,17 +4,22 @@
  *
  * Rules: https on the default port only, no credentials in the URL, no
  * single-label names, no localhost / *.localhost / *.internal / *.local /
- * *.home.arpa names, nothing on faf.one (this Worker's own zone), no IPv4
+ * *.home.arpa names, nothing on faf.one (this Worker's zone) or on the host
+ * the request came in on (the caller passes it; its own card is validated in
+ * process instead, see ownCardPath), no IPv4
  * literal in a private, loopback, link-local, metadata, shared or reserved
  * range, and no IPv6 literal outside global unicast (2000::/3, minus 6to4,
  * Teredo and documentation, which can carry or stand for other addresses).
  * Redirects are followed by hand, at most 2, each hop checked against the
- * same rules. 5 s timeout for the whole chain, body read included; JSON
- * content-type required; body capped at 256 KB.
+ * same rules. 5 s timeout for the whole chain, body read included; body
+ * capped at 256 KB and must parse as JSON. The content-type is not checked:
+ * raw GitHub files, gists and object stores serve JSON as text/plain or
+ * application/octet-stream, and JSON.parse is the real test.
  *
  * Every failure after the first request is reported to the caller as one
- * message (UPSTREAM_FAILED), so the endpoint can't be used to learn which
- * hosts answer or how. The detailed reason stays on the error as `detail`.
+ * message (UPSTREAM_FAILED), so the reply doesn't say whether a host answered
+ * or how. Response time still differs (a timeout takes 5 s, a refused
+ * connection doesn't). The detailed reason stays on the error as `detail`.
  *
  * A hostname is checked as written; DNS answers are not (a Worker can't
  * resolve names itself), so a public name that resolves to a private address
@@ -90,11 +95,14 @@ function blockedV6(h) {
   if (g[0] === 0x2001 && g[1] === 0x0000) return true; // Teredo
   if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
   if ((g[0] & 0xfff0) === 0x3ff0) return true; // 3fff::/20 documentation
+  if (g[0] === 0x2001 && g[1] === 0x0002 && g[2] === 0) return true; // 2001:2::/48 benchmarking
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0010) return true; // 2001:10::/28 ORCHID
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
   return false;
 }
 
 /** Check one URL against the rules. Returns null when allowed, else the reason. */
-export function rejectReason(raw) {
+export function rejectReason(raw, selfHost = "") {
   let u;
   try {
     u = new URL(raw);
@@ -110,6 +118,8 @@ export function rejectReason(raw) {
   const under = (zone) => host === zone || host.endsWith(`.${zone}`);
   if (["internal", "local", "home.arpa"].some(under)) return "internal hostnames are not allowed";
   if (under("faf.one")) return "this service's own domain is not fetched";
+  const self = selfHost.toLowerCase().replace(/\.+$/, "");
+  if (self && host === self) return "this service's own domain is not fetched";
   if (host.startsWith("[") && host.endsWith("]")) {
     return blockedV6(host.slice(1, -1)) ? "private or reserved IPv6 address" : null;
   }
@@ -118,9 +128,24 @@ export function rejectReason(raw) {
   return null;
 }
 
-function isJsonType(ct) {
-  const t = (ct || "").split(";")[0].trim().toLowerCase();
-  return /^application\/([a-z0-9.+-]*\+)?json$/.test(t);
+/** True when `raw` names this Worker's own card on the host it serves. */
+export function ownCardPath(raw, selfHost) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  return (
+    u.protocol === "https:" &&
+    !u.port &&
+    !u.username &&
+    !u.password &&
+    !!selfHost &&
+    host === selfHost.toLowerCase().replace(/\.+$/, "") &&
+    (u.pathname === "/mcp/server-card" || u.pathname === "/.well-known/mcp/server-card")
+  );
 }
 
 async function readCapped(res, signal) {
@@ -195,14 +220,14 @@ function discard(res) {
  * Fetch a Server Card from a caller-supplied URL under the rules above.
  * Resolves to the parsed JSON; throws SafeFetchError with a plain reason.
  */
-export async function fetchCard(raw, fetchImpl = fetch) {
+export async function fetchCard(raw, fetchImpl = fetch, selfHost = "") {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   const timedOut = () => upstream(`timed out after ${TIMEOUT_MS / 1000}s`);
   try {
     let target = raw;
     for (let hop = 0; ; hop++) {
-      const reason = rejectReason(target);
+      const reason = rejectReason(target, selfHost);
       if (reason) throw hop ? upstream(`redirect refused: ${reason}`) : new SafeFetchError(reason);
       // Fetch exactly the URL that was checked.
       const href = new URL(target).href;
@@ -231,10 +256,6 @@ export async function fetchCard(raw, fetchImpl = fetch) {
       if (!res.ok) {
         discard(res);
         throw upstream(`fetch returned ${res.status}`);
-      }
-      if (!isJsonType(res.headers.get("content-type"))) {
-        discard(res);
-        throw upstream("response is not JSON (content-type)");
       }
       let text;
       try {

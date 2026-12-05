@@ -6,7 +6,7 @@
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { call, buildServerCard } from "./_helpers.mjs";
-import { rejectReason, fetchCard, MAX_BYTES, UPSTREAM_FAILED, SafeFetchError } from "../src/safe-fetch.js";
+import { rejectReason, fetchCard, ownCardPath, MAX_BYTES, UPSTREAM_FAILED, SafeFetchError } from "../src/safe-fetch.js";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -88,6 +88,10 @@ const REFUSED = {
   "Teredo": "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
   "IPv6 discard 100::1": "https://[100::1]/",
   "IPv6 documentation 3fff::1": "https://[3fff::1]/",
+  "IPv6 benchmarking 2001:2::1": "https://[2001:2::1]/",
+  "IPv6 ORCHID 2001:10::1": "https://[2001:10::1]/",
+  "IPv6 ORCHIDv2 2001:20::1": "https://[2001:20::1]/",
+  "this service's own host, any other path": "https://context.faf.one/validate?url=x",
 };
 
 for (const [name, target] of Object.entries(REFUSED)) {
@@ -152,7 +156,7 @@ test("Brake · every failure after the first request reads the same to the calle
     "could not fetch": () => { throw new Error("boom"); },
     "fetch returned 403": () => new Response("no", { status: 403 }),
     "fetch returned 404": () => new Response("no", { status: 404 }),
-    "response is not JSON": () => new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }),
+    "response is not valid JSON": () => new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }),
     "response is not valid JSON": () => new Response("{nope", { status: 200, headers: { "content-type": "application/json" } }),
     "without a Location": () => new Response(null, { status: 302 }),
   };
@@ -188,13 +192,54 @@ test("Brake · a third redirect is refused", async () => {
   assert.match((await failure(urls[0])).detail, /more than 2 redirects/);
 });
 
-test("Brake · a non-JSON content-type is refused", async () => {
+test("Brake · a card served as text/plain, octet-stream or with no content-type is accepted", async () => {
+  const target = "https://raw.githubusercontent.com/acme/acme-mcp/main/server-card.json";
+  for (const ct of ["text/plain; charset=utf-8", "application/octet-stream", null]) {
+    fakeFetch({
+      [target]: () => new Response(JSON.stringify(card()), { status: 200, headers: ct ? { "content-type": ct } : {} }),
+    });
+    const { status, body } = await getValidate(target);
+    assert.equal(status, 200, String(ct));
+    assert.equal(body.conformant, true, String(ct));
+  }
+});
+
+test("Brake · an HTML page is refused: it is not valid JSON", async () => {
   const target = "https://cards.example.com/card";
   fakeFetch({ [target]: () => new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } }) });
   const { status, body } = await getValidate(target);
   assert.equal(status, 400);
   assert.equal(body.error, `${target}: ${UPSTREAM_FAILED}`);
-  assert.match((await failure(target)).detail, /not JSON/);
+  assert.match((await failure(target)).detail, /not valid JSON/);
+});
+
+test("Brake · the page's own-card link validates this Worker's card in process, without fetching", async () => {
+  for (const path of ["/mcp/server-card", "/.well-known/mcp/server-card"]) {
+    const calls = forbidFetch();
+    const { status, body } = await getValidate(`https://context.faf.one${path}`);
+    assert.equal(status, 200, path);
+    assert.equal(body.conformant, true, JSON.stringify(body.errors));
+    assert.equal(calls.length, 0, "nothing is fetched");
+  }
+});
+
+test("Brake · ownCardPath matches only https, default port, this host and the two card paths", () => {
+  const self = "context.faf.one";
+  assert.equal(ownCardPath("https://context.faf.one/mcp/server-card", self), true);
+  assert.equal(ownCardPath("https://CONTEXT.faf.one./.well-known/mcp/server-card", self), true);
+  assert.equal(ownCardPath("http://context.faf.one/mcp/server-card", self), false);
+  assert.equal(ownCardPath("https://context.faf.one:8443/mcp/server-card", self), false);
+  assert.equal(ownCardPath("https://u@context.faf.one/mcp/server-card", self), false);
+  assert.equal(ownCardPath("https://other.faf.one/mcp/server-card", self), false);
+  assert.equal(ownCardPath("https://context.faf.one/mcp/server-card/x", self), false);
+  assert.equal(ownCardPath("https://context.faf.one/mcp/server-card", ""), false);
+});
+
+test("Brake · the request's own host is refused even off faf.one (previews, forks)", () => {
+  const self = "card-ref.acme.workers.dev";
+  assert.match(rejectReason(`https://${self}/anything`, self), /own domain/);
+  assert.match(rejectReason(`https://${self.toUpperCase()}./x`, self), /own domain/);
+  assert.equal(rejectReason("https://cards.example.com/card", self), null);
 });
 
 test("Brake · a body over 256 KB is refused, declared or streamed", async () => {
