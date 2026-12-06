@@ -131,10 +131,10 @@ export function rejectReason(raw, selfHost = "") {
 }
 
 /**
- * True when `raw` names this Worker's own card at the origin the request came
- * in on (`self`, the request URL): same scheme, host and port, so it also
- * works under `wrangler dev` (http://localhost:8787). One trailing slash is
- * allowed on the path.
+ * True when `raw` names this Worker's own card on the host the request came
+ * in on (`self`, the request URL): same host, http or https, any port, exact
+ * card path, no credentials. A match is validated in process and never
+ * fetched, so scheme and port don't matter.
  */
 export function ownCardPath(raw, self) {
   let u, s;
@@ -145,14 +145,12 @@ export function ownCardPath(raw, self) {
     return false;
   }
   const host = (h) => h.toLowerCase().replace(/\.+$/, "");
-  const path = u.pathname.replace(/\/$/, "");
   return (
-    u.protocol === s.protocol &&
-    u.port === s.port &&
+    (u.protocol === "https:" || u.protocol === "http:") &&
     !u.username &&
     !u.password &&
     host(u.hostname) === host(s.hostname) &&
-    (path === "/mcp/server-card" || path === "/.well-known/mcp/server-card")
+    (u.pathname === "/mcp/server-card" || u.pathname === "/.well-known/mcp/server-card")
   );
 }
 

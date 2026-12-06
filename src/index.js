@@ -26,6 +26,11 @@ import { fetchCard, ownCardPath, SafeFetchError, UPSTREAM_FAILED } from "./safe-
 
 const FAF_MEDIA_TYPE = "application/vnd.faf+yaml";
 
+/** A path starting with one "/" resolved against the request; anything else as given. */
+function relativeTo(target, url) {
+  return target.startsWith("/") && !target.startsWith("//") ? new URL(target, url).href : target;
+}
+
 /** Validate a card against MCP's published schema → {conformant, errors}. */
 function validationResult(card) {
   const ok = validate(card);
@@ -224,13 +229,16 @@ export default {
         }
       } else if (request.method === "GET" && url.searchParams.get("url")) {
         const target = url.searchParams.get("url");
-        // This Worker's own card is validated in process, never fetched
-        // (the page's "check this site's own card" link asks for it).
+        // This Worker's own card is validated in process, never fetched.
+        // The page's "check this site's own card" link sends the relative
+        // path /mcp/server-card, resolved here against the request, so it
+        // matches whatever host the Worker sees (production, a fork, or
+        // wrangler dev, which rewrites requests to the configured route).
         // Any other URL: fetchCard checks every hop (https on 443, no
         // private, internal, faf.one or own-host names, ≤2 redirects, 5 s,
         // 256 KB). Failures after the first request share one message; the
         // precise reason goes to the log only.
-        if (ownCardPath(target, url.href)) {
+        if (ownCardPath(target, url.href) || ownCardPath(relativeTo(target, url), url.href)) {
           card = buildServerCard(url.host, nowISO);
         } else {
           try {
@@ -330,7 +338,7 @@ var u=document.getElementById('u').value.trim(),c=document.getElementById('c').v
 if(!u&&!c){o.textContent='Paste a Server Card, or give its URL.';return;}
 try{var r=u?await fetch('/validate?url='+encodeURIComponent(u)):await fetch('/validate',{method:'POST',headers:{'content-type':'application/json'},body:c});
 o.textContent=JSON.stringify(await r.json(),null,2);}catch(e){o.textContent='error: '+e}}
-function own(){document.getElementById('c').value='';document.getElementById('u').value=location.origin+'/mcp/server-card';v();}
+function own(){document.getElementById('c').value='';document.getElementById('u').value='/mcp/server-card';v();}
 </script>
 <p class="r">Source: <a href="https://github.com/Wolfe-Jam/faf-server-card-ref">github.com/Wolfe-Jam/faf-server-card-ref</a> · MIT · also: <code>curl -s context.faf.one/validate?url=&lt;your-card&gt;</code></p>
 </body></html>`;

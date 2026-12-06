@@ -224,40 +224,40 @@ test("Brake · the page's own-card link validates this Worker's card in process,
   }
 });
 
-test("Brake · ownCardPath matches only this origin (scheme, host, port) and the two card paths", () => {
+test("Brake · ownCardPath matches this host and the exact card paths, any scheme or port", () => {
   const self = "https://context.faf.one/validate?url=x";
   assert.equal(ownCardPath("https://context.faf.one/mcp/server-card", self), true);
   assert.equal(ownCardPath("https://CONTEXT.faf.one./.well-known/mcp/server-card", self), true);
-  assert.equal(ownCardPath("https://context.faf.one/mcp/server-card/", self), true, "one trailing slash");
-  assert.equal(ownCardPath("https://context.faf.one:443/mcp/server-card", self), true, "443 is the default");
-  assert.equal(ownCardPath("http://context.faf.one/mcp/server-card", self), false);
-  assert.equal(ownCardPath("https://context.faf.one:8443/mcp/server-card", self), false);
+  assert.equal(ownCardPath("http://context.faf.one/mcp/server-card", self), true, "plain-http curl");
+  assert.equal(ownCardPath("https://context.faf.one:8443/mcp/server-card", self), true, "never fetched");
+  assert.equal(ownCardPath("https://context.faf.one/mcp/server-card/", self), false, "a trailing slash is a 404");
   assert.equal(ownCardPath("https://u@context.faf.one/mcp/server-card", self), false);
   assert.equal(ownCardPath("https://other.faf.one/mcp/server-card", self), false);
   assert.equal(ownCardPath("https://context.faf.one/mcp/server-card/x", self), false);
-  assert.equal(ownCardPath("https://context.faf.one/mcp/server-card//", self), false);
+  assert.equal(ownCardPath("ftp://context.faf.one/mcp/server-card", self), false);
   assert.equal(ownCardPath("not a url", self), false);
-  const local = "http://localhost:8787/validate?url=x";
-  assert.equal(ownCardPath("http://localhost:8787/mcp/server-card", local), true, "wrangler dev");
-  assert.equal(ownCardPath("http://localhost:9999/mcp/server-card", local), false, "another port");
 });
 
-test("Brake · under wrangler dev the own-card link validates in process, without fetching", async () => {
-  const calls = forbidFetch();
-  const own = encodeURIComponent("http://localhost:8787/mcp/server-card");
-  const res = await worker.fetch(new Request(`http://localhost:8787/validate?url=${own}`), {}, {});
-  const body = await res.json();
-  assert.equal(res.status, 200);
-  assert.equal(body.conformant, true, JSON.stringify(body.errors));
-  assert.equal(calls.length, 0);
+test("Brake · the page's relative own-card link validates in process, in production and under wrangler dev", async () => {
+  // wrangler dev rewrites requests to the configured route, so the Worker sees
+  // http://context.faf.one/... whatever the browser's address is.
+  for (const origin of ["https://context.faf.one", "http://context.faf.one"]) {
+    const calls = forbidFetch();
+    const res = await worker.fetch(new Request(`${origin}/validate?url=${encodeURIComponent("/mcp/server-card")}`), {}, {});
+    const body = await res.json();
+    assert.equal(res.status, 200, origin);
+    assert.equal(body.conformant, true, JSON.stringify(body.errors));
+    assert.equal(calls.length, 0);
+  }
 });
 
-test("Brake · a trailing slash on the own-card URL still validates in process", async () => {
-  const calls = forbidFetch();
-  const { status, body } = await getValidate("https://context.faf.one/mcp/server-card/");
-  assert.equal(status, 200);
-  assert.equal(body.conformant, true);
-  assert.equal(calls.length, 0);
+test("Brake · a relative path other than the card is not fetched", async () => {
+  for (const rel of ["/validate", "/mcp/server-card/", "//169.254.169.254/latest/meta-data/"]) {
+    const calls = forbidFetch();
+    const { status } = await getValidate(rel);
+    assert.equal(status, 400, rel);
+    assert.equal(calls.length, 0, rel);
+  }
 });
 
 test("Brake · the request's own host is refused even off faf.one (previews, forks)", () => {
