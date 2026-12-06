@@ -230,7 +230,7 @@ export default {
         // private, internal, faf.one or own-host names, ≤2 redirects, 5 s,
         // 256 KB). Failures after the first request share one message; the
         // precise reason goes to the log only.
-        if (ownCardPath(target, url.hostname)) {
+        if (ownCardPath(target, url.href)) {
           card = buildServerCard(url.host, nowISO);
         } else {
           try {

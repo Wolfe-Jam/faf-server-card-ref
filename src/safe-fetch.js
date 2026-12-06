@@ -22,8 +22,10 @@
  * connection doesn't). The detailed reason stays on the error as `detail`.
  *
  * A hostname is checked as written; DNS answers are not (a Worker can't
- * resolve names itself), so a public name that resolves to a private address
- * is out of reach of this check.
+ * resolve names itself). A public name that resolves to a private address
+ * passes this check, and Cloudflare refuses the connection: measured on the
+ * live Worker 2026-12-05, 127.0.0.1.nip.io, localtest.me (127.0.0.1) and
+ * 10.0.0.1.nip.io each came back "fetch returned 530".
  */
 
 export const MAX_REDIRECTS = 2;
@@ -128,23 +130,29 @@ export function rejectReason(raw, selfHost = "") {
   return null;
 }
 
-/** True when `raw` names this Worker's own card on the host it serves. */
-export function ownCardPath(raw, selfHost) {
-  let u;
+/**
+ * True when `raw` names this Worker's own card at the origin the request came
+ * in on (`self`, the request URL): same scheme, host and port, so it also
+ * works under `wrangler dev` (http://localhost:8787). One trailing slash is
+ * allowed on the path.
+ */
+export function ownCardPath(raw, self) {
+  let u, s;
   try {
     u = new URL(raw);
+    s = new URL(self);
   } catch {
     return false;
   }
-  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const host = (h) => h.toLowerCase().replace(/\.+$/, "");
+  const path = u.pathname.replace(/\/$/, "");
   return (
-    u.protocol === "https:" &&
-    !u.port &&
+    u.protocol === s.protocol &&
+    u.port === s.port &&
     !u.username &&
     !u.password &&
-    !!selfHost &&
-    host === selfHost.toLowerCase().replace(/\.+$/, "") &&
-    (u.pathname === "/mcp/server-card" || u.pathname === "/.well-known/mcp/server-card")
+    host(u.hostname) === host(s.hostname) &&
+    (path === "/mcp/server-card" || path === "/.well-known/mcp/server-card")
   );
 }
 
