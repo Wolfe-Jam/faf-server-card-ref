@@ -80,7 +80,8 @@ test("Aero · the validator: an empty press asks for a card, never sends an empt
 test("Aero · the validator: one click checks this site's own card", async () => {
   const html = await (await call("/")).text();
   assert.match(html, /or check this site's own card/);
-  assert.match(html, /location\.origin\+'\/mcp\/server-card'/);
+  // a relative path, so it matches whatever host the Worker sees (incl. wrangler dev)
+  assert.match(html, /getElementById\('u'\)\.value='\/mcp\/server-card'/);
   // and that card validates against MCP's schema, the page's whole point
   const res = await call("/validate", { method: "POST", headers: { "content-type": "application/json" }, body: await (await call("/mcp/server-card")).text() });
   const out = await res.json();
